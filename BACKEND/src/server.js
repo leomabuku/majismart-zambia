@@ -200,7 +200,7 @@ app.patch('/api/users/:id/role', authenticateToken, requireAdmin, UserController
 // ==========================================
 // 3. MONITORING STATIONS & TANKS
 // ==========================================
-app.get('/api/dashboard/summary', StationController.getSummary);
+app.get('/api/dashboard/summary', optionalAuth, StationController.getSummary);
 app.get('/api/stations', optionalAuth, StationController.getAllStations);
 app.get('/api/stations/:id', optionalAuth, StationController.getStationById);
 app.get('/api/my/tanks', authenticateToken, StationController.getMyTanks);
