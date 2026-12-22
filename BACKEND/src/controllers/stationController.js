@@ -40,25 +40,39 @@ export class StationController {
    */
   static async getSummary(req, res) {
     try {
-      const stationCount = (await db.prepare("SELECT count(*) as count FROM monitoring_stations WHERE status = 'ACTIVE'").get()).count;
+      // Anonymous/community views contain unowned public assets. Signed-in
+      // users also see assets assigned to their profile; admins see all assets.
+      const [assetScope, assetScopeParams] = req.user?.role === 'admin'
+        ? ['1=1', []]
+        : ['(i.owner_id IS NULL OR i.owner_id = ?)', [req.user?.id || null]];
+      const stationCount = (await db.prepare(`
+        SELECT count(DISTINCT s.id) as count FROM monitoring_stations s
+        JOIN tanks t ON t.station_id = s.id
+        JOIN tank_installations i ON i.tank_id = t.id
+        WHERE s.status = 'ACTIVE' AND ${assetScope}
+      `).get(...assetScopeParams)).count;
 
       const tankStats = await db.prepare(`
         SELECT
           count(*) as total_tanks,
-          sum(CASE WHEN current_status = 'NORMAL' THEN 1 ELSE 0 END) as normal_tanks,
-          sum(CASE WHEN current_status = 'LOW' THEN 1 ELSE 0 END) as low_tanks,
-          sum(CASE WHEN current_status = 'CRITICAL' THEN 1 ELSE 0 END) as critical_tanks,
-          sum(CASE WHEN current_status = 'OFFLINE' THEN 1 ELSE 0 END) as offline_tanks
-        FROM tanks
-      `).get();
+          sum(CASE WHEN t.current_status = 'NORMAL' THEN 1 ELSE 0 END) as normal_tanks,
+          sum(CASE WHEN t.current_status = 'LOW' THEN 1 ELSE 0 END) as low_tanks,
+          sum(CASE WHEN t.current_status = 'CRITICAL' THEN 1 ELSE 0 END) as critical_tanks,
+          sum(CASE WHEN t.current_status = 'OFFLINE' THEN 1 ELSE 0 END) as offline_tanks
+        FROM tanks t
+        JOIN tank_installations i ON i.tank_id = t.id
+        WHERE ${assetScope}
+      `).get(...assetScopeParams);
 
       // Device connectivity uses the same "did a reading arrive recently" rule as
       // the cards, so a unit posting straight to Supabase is not counted offline.
       const deviceRows = await db.prepare(`
         SELECT d.id, d.device_id_code, d.status, d.last_seen_at, t.last_reading_at
         FROM monitoring_devices d
-        LEFT JOIN tanks t ON t.id = d.tank_id
-      `).all();
+        JOIN tanks t ON t.id = d.tank_id
+        JOIN tank_installations i ON i.tank_id = t.id
+        WHERE ${assetScope}
+      `).all(...assetScopeParams);
       const deviceStats = { total_devices: deviceRows.length, online_devices: 0, offline_devices: 0 };
       for (const device of markReportingTanks(deviceRows)) {
         if (device.reading_fresh || device.status === 'ONLINE') deviceStats.online_devices += 1;
@@ -74,7 +88,12 @@ export class StationController {
         WHERE NOT EXISTS (SELECT 1 FROM report_submission_details d WHERE d.report_id=r.id AND d.provenance IN ('SIMULATED','TEST'))
       `).get();
 
-      const activeAlertsCount = (await db.prepare("SELECT count(*) as count FROM water_alerts WHERE status = 'ACTIVE'").get()).count;
+      const activeAlertsCount = (await db.prepare(`
+        SELECT count(*) as count FROM water_alerts a
+        JOIN tanks t ON t.id = a.tank_id
+        JOIN tank_installations i ON i.tank_id = t.id
+        WHERE a.status = 'ACTIVE' AND ${assetScope}
+      `).get(...assetScopeParams)).count;
 
       return res.json({
         success: true,
@@ -136,6 +155,7 @@ export class StationController {
         return res.status(404).json({ success: false, error: 'Station not found' });
       }
 
+      const [visibility, viewer] = visibleTank(req);
       const tanks = await db.prepare(`
         SELECT t.*, d.device_id_code, d.status as device_status, d.last_seen_at
         FROM tanks t

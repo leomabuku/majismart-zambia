@@ -298,3 +298,40 @@ test('structured customer submission preserves reported details separately from 
   assert.ok(analytics.success); assert.ok(analytics.data.categories.some(r=>r.label==='LOW_PRESSURE' && Number(r.count)>=1));
 });
 
+
+test('station detail returns visible tanks and nearby reports', async () => {
+  const stationsResponse = await fetch(`${BASE_URL}/api/stations`);
+  assert.equal(stationsResponse.status, 200);
+  const stations = await stationsResponse.json();
+  assert.ok(stations.data.length > 0);
+
+  const detailResponse = await fetch(`${BASE_URL}/api/stations/${stations.data[0].id}`);
+  assert.equal(detailResponse.status, 200);
+  const detail = await detailResponse.json();
+  assert.equal(detail.data.id, stations.data[0].id);
+  assert.ok(Array.isArray(detail.data.tanks));
+  assert.ok(Array.isArray(detail.data.recent_reports));
+});
+
+test('public dashboard summary excludes assets assigned to an individual owner', async () => {
+  const { db } = await import('../src/database/db.js');
+  const asset = await db.prepare(`
+    SELECT i.tank_id, i.owner_id FROM tank_installations i
+    WHERE i.owner_id IS NULL LIMIT 1
+  `).get();
+  const owner = await db.prepare("SELECT id FROM profiles WHERE role = 'customer' LIMIT 1").get();
+  assert.ok(asset && owner, 'seeded public asset and customer profile are required');
+  const before = await (await fetch(`${BASE_URL}/api/dashboard/summary`)).json();
+  try {
+    await db.prepare('UPDATE tank_installations SET owner_id = ? WHERE tank_id = ?').run(owner.id, asset.tank_id);
+    const after = await (await fetch(`${BASE_URL}/api/dashboard/summary`)).json();
+    assert.equal(after.summary.total_tanks, before.summary.total_tanks - 1);
+    const anonymousTankList = await (await fetch(`${BASE_URL}/api/tanks`)).json();
+    assert.ok(anonymousTankList.data.every(tank => tank.id !== asset.tank_id));
+    const admin = await login(ADMIN_EMAIL, ADMIN_PASSWORD);
+    const adminSummary = await (await fetch(`${BASE_URL}/api/dashboard/summary`, { headers: authed(admin.token) })).json();
+    assert.ok(adminSummary.summary.total_tanks > after.summary.total_tanks);
+  } finally {
+    await db.prepare('UPDATE tank_installations SET owner_id = ? WHERE tank_id = ?').run(asset.owner_id, asset.tank_id);
+  }
+});
